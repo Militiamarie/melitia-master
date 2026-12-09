@@ -3,7 +3,7 @@
    - navigations / index.html: network-first, cache fallback (offline)
    - other same-origin GETs: stale-while-revalidate
    Bump VERSION on every release so old caches are purged. */
-const VERSION = 'melitia-master-v8';
+const VERSION = 'melitia-master-v9-stems';
 const SHELL = [
   './',
   './index.html',

@@ -2148,5 +2148,10 @@ syncVoxMaster();syncVoxPresets();syncVoxSpacePresets();syncVoxSpaceToggle();sync
   });
 })();
 </script>
+<script>
+/* Stem Splitter (beta) — feature-flagged. Add ?stems=1 to the URL (or localStorage.mm_stems="1") to load stems/stem-splitter.js.
+   Nothing is fetched or shown otherwise. See stems/README.md. */
+try{if(/[?&]stems=1(&|$)/.test(location.search)||localStorage.getItem("mm_stems")==="1"){const s=document.createElement("script");s.src="stems/stem-splitter.js";document.body.appendChild(s)}}catch(e){}
+</script>
 </body>
 </html>
