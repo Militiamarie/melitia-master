@@ -374,8 +374,11 @@ function immersiveParams(s){
 // Deterministic PRNG so the room IR (and so every export) is repeatable.
 function immersiveRng(seed){let x=seed>>>0||1;return()=>{x^=x<<13;x^=x>>>17;x^=x<<5;return((x>>>0)/4294967296)*2-1}}
 // Short synthetic room: discrete early reflections + decaying diffuse tail.
+const ROOM_IR_CACHE=new Map();
 function makeRoomImpulse(ctx,distance){
-  const sr=ctx.sampleRate,secs=0.18+distance*0.7,len=Math.max(1,Math.floor(sr*secs));
+  const sr=ctx.sampleRate,key=sr+"|"+distance.toFixed(4),hit=ROOM_IR_CACHE.get(key);if(hit)return hit;
+  if(ROOM_IR_CACHE.size>8)ROOM_IR_CACHE.clear();
+  const secs=0.18+distance*0.7,len=Math.max(1,Math.floor(sr*secs));
   const ir=ctx.createBuffer(2,len,sr),decay=3+(1-distance)*5;
   const taps=[[0.0071,0.62],[0.0113,0.5],[0.0167,0.44],[0.0229,0.36],[0.0311,0.3],[0.0397,0.24]];
   for(let c=0;c<2;c++){
@@ -383,7 +386,7 @@ function makeRoomImpulse(ctx,distance){
     for(let i=0;i<len;i++){const t=i/len;d[i]=rnd()*Math.exp(-decay*t)*0.35*Math.min(1,i/(sr*0.004))}
     taps.forEach(([t,g],k)=>{const idx=Math.floor((t+(c?0.0017*(k%2?1:-1):0))*sr);if(idx>0&&idx<len)d[idx]+=g*(k%2===c?1:-1)});
   }
-  return ir
+  ROOM_IR_CACHE.set(key,ir);return ir
 }
 function immersivePos(az,el,r){
   const a=az*Math.PI/180,e=el*Math.PI/180;
@@ -602,9 +605,23 @@ function MM_DSP_SOURCE(){
     if(nch===6)return[1,1,1,0,1.41,1.41];
     const w=[];for(let c=0;c<nch;c++)w.push(c<3?1:1.41);return w
   }
+  // Constant-memory, constant-time gated loudness for the REALTIME path (0.1 LU bins, -70..+10 LUFS).
+  // The exact arrays (blocks/st) grow for every 100 ms of playback and were re-scanned/re-sorted on the
+  // audio thread 10x per second (cost grows with elapsed time -> dropouts in long sessions). Offline
+  // export analysis still uses the exact arrays; this is only for live meters / auto-master.
+  const HB=801;
+  class LiveHist{
+    constructor(){this.c=new Float64Array(HB);this.p=new Float64Array(HB);this.n=0;this.sum=0}
+    add(pw){if(!(pw>ABS_P))return;let i=Math.round((lufs(pw)+70)*10);i=i<0?0:i>=HB?HB-1:i;this.c[i]++;this.p[i]+=pw;this.n++;this.sum+=pw}
+    clear(){this.c.fill(0);this.p.fill(0);this.n=0;this.sum=0}
+    // index of first bin whose centre loudness is above the gate power `thr`
+    from(thr){const i=Math.ceil((lufs(thr)+70)*10);return i<0?0:i>HB?HB:i}
+    pct(q,from){let m=0;for(let i=from;i<HB;i++)m+=this.c[i];if(m<2)return null;const r=Math.round(q*(m-1));let a=0;for(let i=from;i<HB;i++){a+=this.c[i];if(a>r)return i/10-70}return null}
+    count(from){let m=0;for(let i=from;i<HB;i++)m+=this.c[i];return m}
+  }
   class LoudnessMeterDSP{
-    constructor(sr,nch){this.sr=sr;this.nch=nch;this.w=channelWeights(nch);this.k=kCoeffs(sr);this.sub=Math.max(1,Math.round(sr/10));this.tp=new TruePeakDetector(nch);this.fr=new Float64Array(nch);this.reset()}
-    reset(){this.z=[];for(let c=0;c<this.nch;c++)this.z.push(new Float64Array(4));this.acc=0;this.cnt=0;this.ring=new Float64Array(30);this.nSub=0;this.blocks=[];this.st=[];this.mom=-Infinity;this.short=-Infinity;this.tpMax=0;this.spMax=0;this.maxM=-Infinity;this.maxS=-Infinity;this.tp.reset()}
+    constructor(sr,nch,opt){this.sr=sr;this.nch=nch;this.live=!!(opt&&opt.live);this.w=channelWeights(nch);this.k=kCoeffs(sr);this.sub=Math.max(1,Math.round(sr/10));this.tp=new TruePeakDetector(nch);this.fr=new Float64Array(nch);this.reset()}
+    reset(){this.z=[];for(let c=0;c<this.nch;c++)this.z.push(new Float64Array(4));this.acc=0;this.cnt=0;this.ring=new Float64Array(30);this.nSub=0;this.blocks=[];this.st=[];this.nBlk=0;this.nSt=0;if(this.hb){this.hb.clear();this.hs.clear()}else{this.hb=new LiveHist();this.hs=new LiveHist()}this.mom=-Infinity;this.short=-Infinity;this.tpMax=0;this.spMax=0;this.maxM=-Infinity;this.maxS=-Infinity;this.tp.reset()}
     process(ch,n,off){
       off=off||0;const s1=this.k[0],s2=this.k[1],nch=this.nch,w=this.w,fr=this.fr;
       for(let i=0;i<n;i++){
@@ -624,8 +641,8 @@ function MM_DSP_SOURCE(){
     }
     _pushSub(p){
       this.ring[this.nSub%30]=p;this.nSub++;
-      if(this.nSub>=4){let s=0;for(let j=1;j<=4;j++)s+=this.ring[(this.nSub-j)%30];const b=s/4;this.blocks.push(b);this.mom=lufs(b);if(this.mom>this.maxM)this.maxM=this.mom}
-      if(this.nSub>=30){let s=0;for(let j=0;j<30;j++)s+=this.ring[j];const b=s/30;this.st.push(b);this.short=lufs(b);if(this.short>this.maxS)this.maxS=this.short}
+      if(this.nSub>=4){let s=0;for(let j=1;j<=4;j++)s+=this.ring[(this.nSub-j)%30];const b=s/4;this.nBlk++;if(this.live)this.hb.add(b);else this.blocks.push(b);this.mom=lufs(b);if(this.mom>this.maxM)this.maxM=this.mom}
+      if(this.nSub>=30){let s=0;for(let j=0;j<30;j++)s+=this.ring[j];const b=s/30;this.nSt++;if(this.live)this.hs.add(b);else this.st.push(b);this.short=lufs(b);if(this.short>this.maxS)this.maxS=this.short}
     }
     integrated(){
       let s=0,n=0;const B=this.blocks;for(let i=0;i<B.length;i++)if(B[i]>ABS_P){s+=B[i];n++}
@@ -637,6 +654,15 @@ function MM_DSP_SOURCE(){
       if(n<2)return 0;const thr=Math.max(ABS_P,s/n*0.01),v=[];for(let i=0;i<S.length;i++)if(S[i]>thr)v.push(lufs(S[i]));
       if(v.length<2)return 0;v.sort((a,b)=>a-b);const pct=q=>v[Math.min(v.length-1,Math.max(0,Math.round(q*(v.length-1))))];return Math.max(0,pct(0.95)-pct(0.10))
     }
+    integratedLive(){
+      const h=this.hb;if(!h.n)return-Infinity;const thr=Math.max(h.sum/h.n*0.1,ABS_P);let s=0,n=0;
+      for(let i=h.from(thr);i<HB;i++){s+=h.p[i];n+=h.c[i]}return n?lufs(s/n):-Infinity
+    }
+    lraLive(){
+      const h=this.hs;if(h.n<2)return 0;const thr=Math.max(ABS_P,h.sum/h.n*0.01),f=h.from(thr);
+      const a=h.pct(0.10,f),b=h.pct(0.95,f);return a==null||b==null?0:Math.max(0,b-a)
+    }
+    snapshotLive(){return{M:this.mom,S:this.short,I:this.integratedLive(),LRA:this.lraLive(),TP:this.tpMax>0?20*Math.log10(this.tpMax):-Infinity,SP:this.spMax>0?20*Math.log10(this.spMax):-Infinity,maxM:this.maxM,maxS:this.maxS}}
     snapshot(){return{M:this.mom,S:this.short,I:this.integrated(),LRA:this.lra(),TP:this.tpMax>0?20*Math.log10(this.tpMax):-Infinity,SP:this.spMax>0?20*Math.log10(this.spMax):-Infinity,maxM:this.maxM,maxS:this.maxS}}
   }
   // Lookahead true-peak limiter. Output is delayed by `latency` samples.
@@ -717,7 +743,7 @@ function MM_DSP_SOURCE(){
   }
   // Realtime loudness auto-master: input meter → slewed gain → TP limiter → output meter.
   class AutoMasterDSP{
-    constructor(sr,nch){this.sr=sr;this.nch=nch;this.inM=new LoudnessMeterDSP(sr,nch);this.outM=new LoudnessMeterDSP(sr,nch);this.lim=new TruePeakLimiterDSP(sr,nch,{ceilingDb:-1,lookaheadMs:5,releaseMs:150});this.target=-14;this.enabled=true;this.gainDb=0;this.corr=0;this.tick=0;this.tmp=[];for(let c=0;c<nch;c++)this.tmp.push(new Float64Array(128));this.reset()}
+    constructor(sr,nch){this.sr=sr;this.nch=nch;this.inM=new LoudnessMeterDSP(sr,nch,{live:true});this.outM=new LoudnessMeterDSP(sr,nch,{live:true});this.lim=new TruePeakLimiterDSP(sr,nch,{ceilingDb:-1,lookaheadMs:5,releaseMs:150});this.target=-14;this.enabled=true;this.gainDb=0;this.corr=0;this.tick=0;this.tmp=[];for(let c=0;c<nch;c++)this.tmp.push(new Float64Array(128));this.reset()}
     reset(){this.inM.reset();this.outM.reset();this.lim.reset();this.gainDb=0;this.desired=0;this.corr=0;this.tick=0;this.settled=0}
     // live control messages: {reset,target,enabled,limitOnly,lim:{ultra,ceiling,release}}
     configure(d){d=d||{};if(d.lim){const o=d.lim;this.lim=o.ultra?new UltraLimiterDSP(this.sr,this.nch,{ceilingDb:o.ceiling==null?-1:o.ceiling,release:o.release||"auto",lookaheadMs:3}):new TruePeakLimiterDSP(this.sr,this.nch,{ceilingDb:-1,lookaheadMs:5,releaseMs:150})}
@@ -728,7 +754,7 @@ function MM_DSP_SOURCE(){
       this.inM.process(inp,n);
       this.tick+=n;
       if(this.tick>=this.sr/10){this.tick=0;
-        const I=this.inM.integrated(),S=this.inM.short,M=this.inM.mom,ref=isFinite(I)&&this.inM.blocks.length>=30?I:(isFinite(S)?S:M);
+        const I=this.inM.integratedLive(),S=this.inM.short,M=this.inM.mom,ref=isFinite(I)&&this.inM.nBlk>=30?I:(isFinite(S)?S:M);
         // limiter-loss compensation: compare output vs (input + gain) over the same 3 s window,
         // only once the gain has been steady for 3 s (no integrator wind-up).
         this.settled=Math.abs(this.desired-this.gainDb)<0.3?this.settled+1:0;
@@ -743,7 +769,7 @@ function MM_DSP_SOURCE(){
       this.lim.minGain=1;this.lim.process(this.tmp,out,n,1);
       this.outM.process(out,n);
     }
-    stats(){return{gainDb:this.gainDb,grDb:-20*Math.log10(Math.max(1e-6,this.lim.minGain)),I:this.outM.integrated()}}
+    stats(){return{gainDb:this.gainDb,grDb:-20*Math.log10(Math.max(1e-6,this.lim.minGain)),I:this.outM.integratedLive()}}
   }
   return{TruePeakDetector,LoudnessMeterDSP,TruePeakLimiterDSP,UltraLimiterDSP,AutoMasterDSP,lufs,TP_LATENCY:D}
 }
@@ -817,7 +843,9 @@ function buildEqGraph(ctx,input,eq,liveOut){
 }
 // LP/HP Q is in dB in Web Audio; the UI uses linear Q everywhere.
 function eqQParam(b){const q=tClamp(b.q,0.1,18);return b.type==="lowpass"||b.type==="highpass"?20*Math.log10(q):q}
-function updateLiveEq(nodes,eq){if(!nodes||nodes.length!==eq.bands.length)return false;eq.bands.forEach((b,i)=>{const f=nodes[i];if(f.type!==b.type)f.type=b.type;f.frequency.value=tClamp(b.f,20,20000);f.gain.value=tClamp(b.g,-18,18);f.Q.value=eqQParam(b)});return true}
+// Live EQ edits glide with setTargetAtTime (direct .value writes step the coefficients -> zipper clicks while playing).
+function mmSmooth(param,v,ctx){const t=ctx&&ctx.currentTime!=null?ctx.currentTime:0;try{param.setTargetAtTime(v,t,0.015)}catch(e){param.value=v}}
+function updateLiveEq(nodes,eq){if(!nodes||nodes.length!==eq.bands.length)return false;eq.bands.forEach((b,i)=>{const f=nodes[i],c=f.context;if(f.type!==b.type)f.type=b.type;mmSmooth(f.frequency,tClamp(b.f,20,20000),c);mmSmooth(f.gain,tClamp(b.g,-18,18),c);mmSmooth(f.Q,eqQParam(b),c)});return true}
 // ---------- Saturation ----------
 const SAT_CURVES={};
 function satDriveLin(drive){return Math.pow(10,tClamp(drive,0,100)*0.24/20)} // 0–24 dB
@@ -933,8 +961,8 @@ async function renderTools(buffer,t){
 // ---------- Realtime loudness worklets (Blob URL module) ----------
 function mmWorkletSource(){
   return "const MMDSP=("+MM_DSP_SOURCE.toString()+")();\n"+
-  "class MMMeter extends AudioWorkletProcessor{constructor(){super();this.m=new MMDSP.LoudnessMeterDSP(sampleRate,2);this.n=0;this.port.onmessage=e=>{if(e.data&&e.data.reset)this.m.reset()}}\n"+
-  "process(inputs,outputs){const i=inputs[0],o=outputs[0];if(!i||!i.length)return true;const ch=[i[0],i[1]||i[0]],n=i[0].length;this.m.process(ch,n);for(let c=0;c<o.length;c++)o[c].set(ch[Math.min(c,1)]);this.n+=n;if(this.n>=sampleRate/10){this.n=0;this.port.postMessage(this.m.snapshot())}return true}}\n"+
+  "class MMMeter extends AudioWorkletProcessor{constructor(){super();this.m=new MMDSP.LoudnessMeterDSP(sampleRate,2,{live:true});this.n=0;this.port.onmessage=e=>{if(e.data&&e.data.reset)this.m.reset()}}\n"+
+  "process(inputs,outputs){const i=inputs[0],o=outputs[0];if(!i||!i.length)return true;const ch=[i[0],i[1]||i[0]],n=i[0].length;this.m.process(ch,n);for(let c=0;c<o.length;c++)o[c].set(ch[Math.min(c,1)]);this.n+=n;if(this.n>=sampleRate/10){this.n=0;this.port.postMessage(this.m.snapshotLive())}return true}}\n"+
   "registerProcessor('mm-meter',MMMeter);\n"+
   "class MMAuto extends AudioWorkletProcessor{constructor(){super();this.a=new MMDSP.AutoMasterDSP(sampleRate,2);this.n=0;this.port.onmessage=e=>{this.a.configure(e.data||{})}}\n"+
   "process(inputs,outputs){const i=inputs[0],o=outputs[0];if(!i||!i.length)return true;const ch=[i[0],i[1]||i[0]],n=i[0].length;this.a.process(ch,[o[0],o[1]||new Float32Array(n)],n);this.n+=n;if(this.n>=sampleRate/5){this.n=0;this.port.postMessage(this.a.stats())}return true}}\n"+
@@ -963,10 +991,10 @@ function mmMakeTailNodes(ctx,useWorklet,onMeter,onAuto){
     me.port.onmessage=e=>onMeter(e.data);am.port.onmessage=e=>onAuto(e.data);
     return{am,me,send:(o)=>am.port.postMessage(o),resetMeter:()=>me.port.postMessage({reset:true}),mode:"AudioWorklet"}
   }
-  const amD=new MMDSP.AutoMasterDSP(ctx.sampleRate,2),meD=new MMDSP.LoudnessMeterDSP(ctx.sampleRate,2);
+  const amD=new MMDSP.AutoMasterDSP(ctx.sampleRate,2),meD=new MMDSP.LoudnessMeterDSP(ctx.sampleRate,2,{live:true});
   const am=ctx.createScriptProcessor(2048,2,2),me=ctx.createScriptProcessor(2048,2,2);let tick=0;
   am.onaudioprocess=e=>{const ib=e.inputBuffer,ob=e.outputBuffer,n=ib.length;amD.process([ib.getChannelData(0),ib.getChannelData(1)],[ob.getChannelData(0),ob.getChannelData(1)],n);onAuto(amD.stats())};
-  me.onaudioprocess=e=>{const ib=e.inputBuffer,ob=e.outputBuffer,n=ib.length,ch=[ib.getChannelData(0),ib.getChannelData(1)];meD.process(ch,n);ob.getChannelData(0).set(ch[0]);ob.getChannelData(1).set(ch[1]);tick+=n;if(tick>=ctx.sampleRate/10){tick=0;onMeter(meD.snapshot())}};
+  me.onaudioprocess=e=>{const ib=e.inputBuffer,ob=e.outputBuffer,n=ib.length,ch=[ib.getChannelData(0),ib.getChannelData(1)];meD.process(ch,n);ob.getChannelData(0).set(ch[0]);ob.getChannelData(1).set(ch[1]);tick+=n;if(tick>=ctx.sampleRate/10){tick=0;onMeter(meD.snapshotLive())}};
   return{am,me,send:(o)=>amD.configure(o),resetMeter:()=>meD.reset(),mode:"ScriptProcessor"}
 }
 // Realtime version of renderMaster (preset shelves → compressor → makeup → soft ceiling).
@@ -1665,7 +1693,7 @@ bindToolToggle("meterToggle",tools.meter,()=>{$("meterBody").classList.toggle("d
 $("meterReset").onclick=()=>{mHist.m=[];mHist.s=[];mHist.src="live";if(pv.tail)pv.tail.resetMeter();setMeterNumbers({M:-Infinity,S:-Infinity,I:-Infinity,TP:-Infinity,LRA:NaN},"Reset");drawMeter()};
 // ---------- Unified realtime preview: tools → immersive → preset master → auto-master → meter ----------
 const chainPreviewBtn=$("chainPreviewBtn");
-const pv={ctx:null,src:null,head:[],startAt:0,offset:0,timer:null,tail:null,tailPromise:null,live:{},peakScale:1,peakFor:null};
+const pv={ctx:null,src:null,head:[],startAt:0,offset:0,timer:null,tail:null,tailPromise:null,live:{},peakScale:1,peakFor:null,st:null,fading:[],ctxWanted:0};
 function previewRunning(){return!!pv.src}
 function setPreviewLabels(on){immPreviewBtn.textContent=on?"Stop preview":"Live preview";chainPreviewBtn.textContent=on?"Stop preview":"Preview chain";const vb=document.getElementById("voxPreviewBtn");if(vb)vb.textContent=on?"Stop preview":"Preview chain"}
 function currentMasterOpts(){const cfg=PRESETS[style];let high=cfg.eq_gain_high,low=cfg.eq_gain_low;if(depthOn)low+=1;if(presenceOn)high+=0.9;return{highDb:high,lowDb:low,threshold:cfg.comp_threshold,ratio:cfg.comp_ratio,makeupDb:cfg.limiter_boost,ceilingDb:-1}}
@@ -1675,36 +1703,70 @@ async function ensureTail(){
     t.am.connect(t.me);t.me.connect(pv.ctx.destination);t.send({target:tools.am.target,enabled:tools.am.on});pv.tail=t;sendLimiterConfig();return t})();
   return pv.tailPromise
 }
+// Preview AudioContext: 'playback' latency hint (bigger render buffers = far fewer underruns on iPad Safari;
+// the preview is not an instrument so extra output latency is irrelevant) and sampleRate = the decoded
+// file's rate so AudioBufferSourceNode never has to resample in real time. Recreated if the rate changes.
+function mmEnsurePreviewCtx(){
+  const want=audioBuffer?audioBuffer.sampleRate:0,AC=window.AudioContext||window.webkitAudioContext;
+  if(pv.ctx&&want&&pv.ctxWanted!==want){try{pv.ctx.close()}catch(e){}pv.ctx=null;pv.tail=null;pv.tailPromise=null;pv.head=[];pv.live={};pv.fading=[]}
+  if(!pv.ctx){
+    let c=null;pv.ctxWanted=want||0;
+    if(want){try{c=new AC({latencyHint:"playback",sampleRate:want})}catch(e){c=null}}
+    if(!c){try{c=new AC({latencyHint:"playback"})}catch(e){c=new AC()}}
+    pv.ctx=c
+  }
+  return pv.ctx
+}
+function previewPos(){if(!pv.ctx||!audioBuffer)return pv.offset;const el=Math.max(0,pv.ctx.currentTime-pv.startAt);return(pv.offset+el)%audioBuffer.duration}
+function mmDisposeChain(c){
+  if(c.timer)clearTimeout(c.timer);
+  if(c.src){try{c.src.onended=null;c.src.stop()}catch(e){}}
+  (c.head||[]).forEach(n=>{try{n.disconnect()}catch(e){}});((c.live&&c.live.osc)||[]).forEach(o=>{try{o.stop()}catch(e){}})
+}
 function stopImmersivePreview(keepPos){
   clearTimeout(pv.timer);
-  if(pv.src){try{pv.src.onended=null;pv.src.stop()}catch(e){}if(keepPos&&pv.ctx&&audioBuffer)pv.offset=(pv.offset+pv.ctx.currentTime-pv.startAt)%audioBuffer.duration;pv.src=null}
-  pv.head.forEach(n=>{try{n.disconnect()}catch(e){}});(pv.live.osc||[]).forEach(o=>{try{o.stop()}catch(e){}});pv.head=[];pv.live={};
+  if(pv.src){if(keepPos&&pv.ctx&&audioBuffer)pv.offset=previewPos();pv.src.onended=null;try{pv.src.stop()}catch(e){}pv.src=null}
+  mmDisposeChain({head:pv.head,live:pv.live});(pv.fading||[]).forEach(mmDisposeChain);pv.fading=[];pv.head=[];pv.live={};
   if(!keepPos){pv.offset=0;pv.fresh=true;if(pv.tail){pv.tail.send({reset:true})}}
   setPreviewLabels(false)
 }
-async function startImmersivePreview(){
+const MM_XFADE=0.1; // s — parameter-change rebuilds crossfade old/new chain instead of cutting audio
+// xfade=true: a control changed while playing → build the new chain in parallel, then crossfade (no gap, no click).
+async function startImmersivePreview(xfade){
   if(!audioBuffer)return;
-  if(!pv.ctx)pv.ctx=new(window.AudioContext||window.webkitAudioContext)();
-  if(pv.ctx.state==="suspended")pv.ctx.resume(); // inside the tap gesture (iOS)
+  const ctx=mmEnsurePreviewCtx();
+  if(ctx.state==="suspended")ctx.resume(); // inside the tap gesture (iOS)
   if(!player.paused)player.pause();
   const tail=await ensureTail();
-  if(pv.src)return; // started meanwhile
+  if(xfade){if(!pv.src||pv.ctx!==ctx)return}else if(pv.src)return; // stopped / started meanwhile
   if(pv.fresh!==false){pv.fresh=false;tail.resetMeter();mHist.m=[];mHist.s=[]}
   if(pv.peakFor!==audioBuffer){let pk=0;for(let c=0;c<audioBuffer.numberOfChannels;c++){const d=audioBuffer.getChannelData(c);for(let i=0;i<d.length;i+=3){const a=Math.abs(d[i]);if(a>pk)pk=a}}pv.peakScale=pk>1e-6?Math.min(1,0.89/pk):1;pv.peakFor=audioBuffer}
-  const ctx=pv.ctx,src=ctx.createBufferSource();src.buffer=audioBuffer;
+  const live={},src=ctx.createBufferSource();src.buffer=audioBuffer;
   const norm=ctx.createGain();norm.gain.value=pv.peakScale;src.connect(norm);
-  let node=norm;if(typeof voxActive==="function"&&voxActive())node=buildVoxGraph(ctx,node,voxSnapshot(),pv.live,tail.mode==="AudioWorklet");
-  node=buildToolsGraph(ctx,node,tools,pv.live);
+  let node=norm;if(typeof voxActive==="function"&&voxActive())node=buildVoxGraph(ctx,node,voxSnapshot(),live,tail.mode==="AudioWorklet");
+  node=buildToolsGraph(ctx,node,tools,live);
   if(immersive.enabled)node=buildImmersiveGraph(ctx,node,immersive);
   if(presetStage.on)node=buildMasterApprox(ctx,node,currentMasterOpts());
   let sn=null;if(studioActive()){sn=mmMakeStudioNode(ctx,tail.mode==="AudioWorklet",studioSnapshot());node.connect(sn);node=sn}
   const st=ctx.createGain();st.channelCount=2;st.channelCountMode="explicit";st.channelInterpretation="speakers";node.connect(st);st.connect(tail.am);
-  pv.head=[src,norm,st];if(sn)pv.head.push(sn);if(pv.live.voxHead)pv.head.push.apply(pv.head,pv.live.voxHead);
+  const head=[src,norm,st];if(sn)head.push(sn);if(live.voxHead)head.push.apply(head,live.voxHead);
+  // The graph above can take tens of ms to build on iPad: read the clock/position only now so the new
+  // source lines up with where the old one is.
+  const now=ctx.currentTime,lead=xfade?0.02:0,pos=xfade?previewPos():pv.offset,start=(pos+lead)%audioBuffer.duration;
+  if(xfade){
+    const old={src:pv.src,head:pv.head,live:pv.live,st:pv.st};
+    st.gain.setValueAtTime(0,now);st.gain.linearRampToValueAtTime(1,now+lead+MM_XFADE);
+    if(old.st){const g=old.st.gain;g.cancelScheduledValues(now);g.setValueAtTime(g.value,now);g.linearRampToValueAtTime(0,now+lead+MM_XFADE)}
+    try{old.src.stop(now+lead+MM_XFADE+0.02)}catch(e){}
+    old.src.onended=null;(pv.fading=pv.fading||[]).push(old);
+    old.timer=setTimeout(()=>{mmDisposeChain(old);pv.fading=pv.fading.filter(o=>o!==old)},(lead+MM_XFADE+0.15)*1000);
+  }
   src.onended=()=>{if(pv.src===src){pv.src=null;pv.offset=0;setPreviewLabels(false)}};
-  pv.startAt=ctx.currentTime;src.start(0,pv.offset);pv.src=src;mHist.src="live";setPreviewLabels(true)
+  pv.head=head;pv.live=live;pv.st=st;
+  pv.startAt=now+lead;pv.offset=start;src.start(now+lead,start);pv.src=src;mHist.src="live";setPreviewLabels(true)
 }
 function previewLiveEq(){return previewRunning()&&tools.eq.on&&updateLiveEq(pv.live.eq,tools.eq)}
-function restartPreviewSoon(){if(!pv.src)return;clearTimeout(pv.timer);pv.timer=setTimeout(()=>{if(pv.src){stopImmersivePreview(true);startImmersivePreview()}},180)}
+function restartPreviewSoon(){if(!pv.src)return;clearTimeout(pv.timer);pv.timer=setTimeout(()=>{if(pv.src)startImmersivePreview(true).catch(e=>setStatus("Preview failed.\n"+e.message,"err"))},180)}
 function togglePreview(){if(!audioBuffer){setStatus("Upload a mix first.","err");return}if(pv.src)stopImmersivePreview(false);else startImmersivePreview().catch(e=>setStatus("Preview failed.\n"+e.message,"err"))}
 immPreviewBtn.onclick=togglePreview;chainPreviewBtn.onclick=togglePreview;
 player.addEventListener("play",()=>{if(pv.src)stopImmersivePreview(true)});
